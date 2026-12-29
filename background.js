@@ -65,6 +65,20 @@ function capList(list) {
   return list;
 }
 
+// Each update reads a tab's data, changes it and writes it back. Updates to the
+// same tab run one at a time, or overlapping ones would overwrite each other.
+const pendingWork = new Map();
+
+function inTabOrder(tabId, work) {
+  const previous = pendingWork.get(tabId) || Promise.resolve();
+  const current = previous.then(work);
+  const settled = current.catch(() => {}).then(() => {
+    if (pendingWork.get(tabId) === settled) pendingWork.delete(tabId);
+  });
+  pendingWork.set(tabId, settled);
+  return current;
+}
+
 async function appendConsoleIssue(tabId, issue) {
   const data = await getTabData(tabId);
   data.consoleIssues = capList([...data.consoleIssues, issue]);
@@ -105,24 +119,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const tabId = sender.tab.id;
 
     if (message.type === 'console-issue') {
-      appendConsoleIssue(tabId, {
+      inTabOrder(tabId, () => appendConsoleIssue(tabId, {
         level: message.level,
         message: message.message,
         source: message.source,
         timeStamp: message.timeStamp,
-      });
+      }));
       return undefined;
     }
 
     if (message.type === 'performance-data') {
-      storePerformanceData(tabId, message.navigationEntries, message.resourceEntries);
+      inTabOrder(tabId, () =>
+        storePerformanceData(tabId, message.navigationEntries, message.resourceEntries)
+      );
       return undefined;
     }
   }
 
   // Messages from popup.js target an explicit tabId.
   if (message.type === 'get-diagnostics' && typeof message.tabId === 'number') {
-    getTabData(message.tabId).then((data) => {
+    inTabOrder(message.tabId, () => getTabData(message.tabId)).then((data) => {
       const badges = computeBadgeCounts(data);
       sendResponse({ ok: true, data, badges });
     });
@@ -130,14 +146,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'clear-diagnostics' && typeof message.tabId === 'number') {
-    clearTabData(message.tabId).then(() => {
+    inTabOrder(message.tabId, () => clearTabData(message.tabId)).then(() => {
       sendResponse({ ok: true });
     });
     return true;
   }
 
   if (message.type === 'export-report' && typeof message.tabId === 'number') {
-    getTabData(message.tabId).then((data) => {
+    inTabOrder(message.tabId, () => getTabData(message.tabId)).then((data) => {
       const report = compileReport({
         tab: data.tab,
         consoleIssues: data.consoleIssues,
@@ -158,13 +174,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 chrome.webRequest.onCompleted.addListener(
   (details) => {
     if (details.tabId < 0) return;
-    appendRequestRecord(details.tabId, {
+    inTabOrder(details.tabId, () => appendRequestRecord(details.tabId, {
       url: details.url,
       method: details.method,
       statusCode: details.statusCode,
       error: null,
       timeStamp: details.timeStamp,
-    });
+    }));
   },
   { urls: ['http://*/*', 'https://*/*'] }
 );
@@ -172,13 +188,13 @@ chrome.webRequest.onCompleted.addListener(
 chrome.webRequest.onErrorOccurred.addListener(
   (details) => {
     if (details.tabId < 0) return;
-    appendRequestRecord(details.tabId, {
+    inTabOrder(details.tabId, () => appendRequestRecord(details.tabId, {
       url: details.url,
       method: details.method,
       statusCode: null,
       error: details.error,
       timeStamp: details.timeStamp,
-    });
+    }));
   },
   { urls: ['http://*/*', 'https://*/*'] }
 );
@@ -187,14 +203,14 @@ chrome.webRequest.onErrorOccurred.addListener(
 
 chrome.webNavigation.onBeforeNavigate.addListener((details) => {
   if (details.frameId !== 0) return;
-  clearTabData(details.tabId);
+  inTabOrder(details.tabId, () => clearTabData(details.tabId));
 });
 
 chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId !== 0) return;
-  updateTabInfo(details.tabId);
+  inTabOrder(details.tabId, () => updateTabInfo(details.tabId));
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  chrome.storage.session.remove(storageKey(tabId));
+  inTabOrder(tabId, () => chrome.storage.session.remove(storageKey(tabId)));
 });
